@@ -12,10 +12,28 @@ import cartopy.feature as cfeature
 from datetime import datetime, timedelta
 import matplotlib.pyplot as pp
 import matplotlib.colors as mcolor
+from metpy.plots import StationPlot, sky_cover
 import numpy as np
 import os
 import pygrib
 import urllib.request as urlreq
+
+### Some useful constants
+#From Petty
+G = 9.80665 #Gravitational Acceleration (m/s^2)
+P0 = 101325.0 #Standard Sea Pressure (Pa)
+RD = 287.047 #Gas Constant for Dry Air (J/kg/K)
+RV = 461.5 #Gas Constant for Water Vapor (J/kg/K)
+CP = 1005.0 #Heat Capacity of Dry Air with Constant Pressure (J/kg/K)
+CV = 718.0 #Heat Capacity of Dry Air with Constant Volume (J/kg/K)
+CW = 4186.0 #Heat capacity of Liquid Water (J/kg/K)
+
+#From Hartmann
+CVP = 1952.0 #Heat Capacity of Water Vapor with Constant Pressure (J/kg/K)
+CVV = 1463.0 #Heat Capacity of Water Vapor with Constant Volume (J/kg/K)
+LV0 = 2.5e6 #Latent Heat of Vaporization at 0'C (J/kg)
+LV100 = 2.25e6 #Latent Heat of Vaporization at 100'C (J/kg)
+LF = 3.34e5 #Latent Heat of Fusion at 0'C (J/kg)
 
 ### The main object
 ### Inputs:
@@ -101,7 +119,6 @@ class model_plotter:
     ###  lonlat, location to take cross-section
     ###  direction, direction of cross-section. May be 'we' or 'sn'
     ###    for west-east and sotuh-north
-
     def cross_section(self, var1, lonlat, direction, var2=None, spath=None, xlimit=(-135, -60), ylimit=(1000, 50), nlevs=15):
 
         # Check if potetnial temp is desired
@@ -215,6 +232,65 @@ class model_plotter:
 
         return fig, ax
 
+    ### Function to create a map of a variable at a desired pressure level
+    ### Inputs, pres, int pressure level in mb.
+    def map_var(self, var1, pres, var2=None, spath=None, latlon_extent=[-135, -60, 20, 55], point=None, nbarbs=15, projection=ccrs.PlateCarree()):
+
+        # Preserve the current variable list
+        old_vars = self.vars
+
+        # Set the variables to the standard list
+        if (var2 == None):
+            self.set_vars({
+                var1: [f'{pres} mb'],
+            })
+        else:
+            self.set_vars({
+                var1: [f'{pres} mb'],
+                var2: [f'{pres} mb'],
+                    })
+
+        # Download the data
+        data = self.download_vars()
+
+        # Create the map
+        data_proj = ccrs.PlateCarree()
+        proj = projection
+
+        # Make the plots
+        fig, axes = pp.subplots(nrows=1, ncols=1, figsize=(18,10), subplot_kw={'projection':proj}, constrained_layout=True)
+
+        axes.set_title(f'{pres} level \nValid Time: {(self.date+timedelta(hours=self.forecast)).strftime("%Y-%m-%d %H:%M UTC")}', fontsize=16, fontweight='bold', loc='left', ha='left')
+        hcont = axes.contour(data['lons'], data['lats'], data[f'{var2}{pres} mb'], colors='black', levels=20, transform=data_proj)
+        axes.clabel(hcont, hcont.levels, inline=True, fontsize=10)
+
+        norm = mcolor.BoundaryNorm(np.arange(20, 70, 5), self.tempSFC.N, extend='both')
+        fcont = axes.pcolormesh(data['lons'], data['lats'], thetaE-273.15, cmap=self.tempSFC, norm=norm, shading='nearest', transform=data_proj)
+        cb = fig.colorbar(fcont, ax=axes, orientation='horizontal', pad=0.02, aspect=50)
+        cb.set_label('$\\theta_E$ (K)', fontsize=14, fontweight='roman')
+
+        axes.barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
+                        data[f'UGRD{pres} mb'][::nbarbs,::nbarbs]*1.94, data[f'VGRD{pres} mb'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
+
+        # Add decorations
+        axes.add_feature(cfeature.COASTLINE)
+        axes.add_feature(cfeature.BORDERS)
+        axes.add_feature(cfeature.STATES)
+        axes.set_extent(latlon_extent, crs=data_proj)
+
+        # Add a point of interest
+        if (point != None):
+            axes.scatter(point[0], point[1], marker='x', s=30, c='darkgoldenrod', transform=ccrs.PlateCarree())
+
+        # Save the plot if desired
+        if (type(spath) == str):
+            pp.savefig(spath)
+
+        # Reset variable list
+        self.vars = old_vars
+
+        return fig, axes
+
     ### Function to create a QG PV map
     ### If save_data is a string, then the data will be saved as a numpy zip array to that path
     ### If load_file is a string, then that numpy zip file will be loaded.
@@ -317,6 +393,139 @@ class model_plotter:
 
         return
 
+    ### Function to create a standardized surface plot
+    def surface_plot(self, spath=None, latlon_extent=[-135, -60, 20, 55], point=None, nbarbs=15, projection=ccrs.PlateCarree()):
+
+        # Preserve the current variable list
+        old_vars = self.vars
+
+        # Set the variables to the standard list
+        if (self.source == 'gfs'):
+            pvar = 'PRMSL'
+        elif (self.source == 'hrrr'):
+            pvar = 'MSLMA'
+
+        self.set_vars({
+            'TMP': ['2 m above ground'],
+            pvar: ['mean sea level'],
+            'RH': ['2 m above ground'],
+            'UGRD': ['10 m above ground'],
+            'VGRD': ['10 m above ground'],
+        })
+
+        # Download the data
+        data = self.download_vars()
+
+        # Create the map
+        data_proj = ccrs.PlateCarree()
+        proj = projection
+
+        # Make the plots
+        fig, axes = pp.subplots(nrows=1, ncols=1, figsize=(18,10), subplot_kw={'projection':proj}, constrained_layout=True)
+
+        axes.set_title(f'Surface\nValid Time: {(self.date+timedelta(hours=self.forecast)).strftime("%Y-%m-%d %H:%M UTC")}', fontsize=16, fontweight='bold', loc='left', ha='left')
+        hcont = axes.contour(data['lons'], data['lats'], data[f'{pvar}mean sea level']/100.0, colors='black', levels=np.arange(949, 1041, 4), transform=data_proj)
+        axes.clabel(hcont, hcont.levels, inline=True, fontsize=10)
+
+        # 2 m Temperature
+        norm = mcolor.BoundaryNorm(np.arange(-15, 35, 5), self.tempSFC.N, extend='both')
+        fcont = axes.pcolormesh(data['lons'], data['lats'], data['TMP2 m above ground']-273.15, cmap=self.tempSFC, norm=norm, shading='nearest', transform=data_proj)
+        cb = fig.colorbar(fcont, ax=axes, orientation='horizontal', pad=0.02, aspect=50)
+        cb.set_label('Temperature (°C)', fontsize=14, fontweight='roman')
+
+        axes.barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
+                        data['UGRD10 m above ground'][::nbarbs,::nbarbs]*1.94, data['VGRD10 m above ground'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
+
+        # Add decorations
+        axes.add_feature(cfeature.COASTLINE)
+        axes.add_feature(cfeature.BORDERS)
+        axes.add_feature(cfeature.STATES)
+        axes.set_extent(latlon_extent, crs=data_proj)
+
+        # Add a point of interest
+        if (point != None):
+            axes.scatter(point[0], point[1], marker='x', s=30, c='darkgoldenrod', transform=ccrs.PlateCarree())
+
+        # Save the plot if desired
+        if (type(spath) == str):
+            pp.savefig(spath)
+
+        # Reset variable list
+        self.vars = old_vars
+
+        return fig, axes
+
+    ### Function to create a ThetaE plot at desired pressure level
+    ### Inputs, pres, int pressure level in mb.
+    def thetae_plot(self, pres, spath=None, latlon_extent=[-135, -60, 20, 55], point=None, nbarbs=15, projection=ccrs.PlateCarree()):
+
+        # Preserve the current variable list
+        old_vars = self.vars
+
+        # Set the variables to the standard list
+        self.set_vars({
+            'TMP': [f'{pres} mb'],
+            'RH': [f'{pres} mb'],
+            'UGRD': [f'{pres} mb'],
+            'VGRD': [f'{pres} mb'],
+            'HGT': [f'{pres} mb'],
+        })
+
+        # Change pressure to Pa for computations
+        p_Pa = pres*100.0
+
+        # Download the data
+        data = self.download_vars()
+
+        # Compute the Theta E
+        es = 611.2*np.exp(17.67*(data[f'TMP{pres} mb']-273.15)/(data[f'TMP{pres} mb']+243.5))
+        e = es*data[f'RH{pres} mb']/100.0
+        rv = (RD/RV*e)/(p_Pa-e)
+        rt = 0 # Liquid water mixing ratio, just neglecting
+
+        a = (data[f'TMP{pres} mb'])*(100000.0/p_Pa)**(RD/(CP+rt*CW))
+        b = (data[f'RH{pres} mb']/100.0)**(-rv*RV/(CP+rt*CW))
+        c = np.exp(LV0*rv/((CP+rt*CW)*(data[f'TMP{pres} mb'])))
+        thetaE = a*b*c
+
+        # Create the map
+        data_proj = ccrs.PlateCarree()
+        proj = projection
+
+        # Make the plots
+        fig, axes = pp.subplots(nrows=1, ncols=1, figsize=(18,10), subplot_kw={'projection':proj}, constrained_layout=True)
+
+        axes.set_title(f'{pres} hPa \nValid Time: {(self.date+timedelta(hours=self.forecast)).strftime("%Y-%m-%d %H:%M UTC")}', fontsize=16, fontweight='bold', loc='left', ha='left')
+        hcont = axes.contour(data['lons'], data['lats'], data[f'HGT{pres} mb'], colors='black', levels=20, transform=data_proj)
+        axes.clabel(hcont, hcont.levels, inline=True, fontsize=10)
+
+        norm = mcolor.BoundaryNorm(np.arange(20, 70, 5), self.tempSFC.N, extend='both')
+        fcont = axes.pcolormesh(data['lons'], data['lats'], thetaE-273.15, cmap=self.tempSFC, norm=norm, shading='nearest', transform=data_proj)
+        cb = fig.colorbar(fcont, ax=axes, orientation='horizontal', pad=0.02, aspect=50)
+        cb.set_label('$\\theta_E$ (°C)', fontsize=14, fontweight='roman')
+
+        axes.barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
+                        data[f'UGRD{pres} mb'][::nbarbs,::nbarbs]*1.94, data[f'VGRD{pres} mb'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
+
+        # Add decorations
+        axes.add_feature(cfeature.COASTLINE)
+        axes.add_feature(cfeature.BORDERS)
+        axes.add_feature(cfeature.STATES)
+        axes.set_extent(latlon_extent, crs=data_proj)
+
+        # Add a point of interest
+        if (point != None):
+            axes.scatter(point[0], point[1], marker='x', s=30, c='darkgoldenrod', transform=ccrs.PlateCarree())
+
+        # Save the plot if desired
+        if (type(spath) == str):
+            pp.savefig(spath)
+
+        # Reset variable list
+        self.vars = old_vars
+
+        return fig, axes
+
     ### Function to make a standardized 4-panel plot
     def four_panel(self, spath=None, latlon_extent=[-135, -60, 20, 55], point=None, nbarbs=15, projection=ccrs.PlateCarree()):
 
@@ -359,7 +568,7 @@ class model_plotter:
         cb.set_label('Wind Speed (kts)', fontsize=14, fontweight='roman')
 
         axes[0,0].barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
-                        data['UGRD250 mb'][::nbarbs,::nbarbs], data['VGRD250 mb'][::nbarbs,::nbarbs], transform=data_proj)
+                        data['UGRD250 mb'][::nbarbs,::nbarbs]*1.94, data['VGRD250 mb'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
 
         # 500 mb
         axes[0,1].set_title('500 mb', loc='left', ha='left', fontsize=16, fontweight='bold')
@@ -372,7 +581,7 @@ class model_plotter:
         cb.set_label('Absolute Vorticity (s$^{-1}$)', fontsize=14, fontweight='roman')
 
         axes[0,1].barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
-                        data['UGRD500 mb'][::nbarbs,::nbarbs], data['VGRD500 mb'][::nbarbs,::nbarbs], transform=data_proj)
+                        data['UGRD500 mb'][::nbarbs,::nbarbs]*1.94, data['VGRD500 mb'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
 
         # 700 mb
         axes[1,0].set_title('700 mb', loc='left', ha='left', fontsize=16, fontweight='bold')
@@ -391,14 +600,14 @@ class model_plotter:
         #axes[1,0].clabel(mcont, mcont.levels, inline=True, fontsize=10)
 
         axes[1,0].barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
-                        data['UGRD700 mb'][::nbarbs,::nbarbs], data['VGRD700 mb'][::nbarbs,::nbarbs], transform=data_proj)
+                        data['UGRD700 mb'][::nbarbs,::nbarbs]*1.94, data['VGRD700 mb'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
 
         # 850 mb
         axes[1,1].set_title('850 mb', loc='left', ha='left', fontsize=16, fontweight='bold')
         hcont = axes[1,1].contour(data['lons'], data['lats'], data['HGT850 mb'], colors='black', levels=20, transform=data_proj)
         axes[1,1].clabel(hcont, hcont.levels, inline=True, fontsize=10)
 
-        norm = mcolor.BoundaryNorm(np.linspace(-20, 20, 21), self.temp700.N, extend='both')
+        norm = mcolor.BoundaryNorm(np.linspace(-35, 25, 21), self.temp850.N, extend='both')
         fcont = axes[1,1].pcolormesh(data['lons'], data['lats'], data['TMP850 mb']-273.15, cmap=self.temp700, norm=norm, shading='nearest', transform=data_proj)
         cb = fig.colorbar(fcont, ax=axes[1,1], orientation='horizontal', pad=0.02, aspect=50)
         cb.set_label('Temperature (°C)', fontsize=14, fontweight='roman')
@@ -407,7 +616,7 @@ class model_plotter:
         axes[1,1].clabel(mcont, mcont.levels, inline=True, fontsize=10)
 
         axes[1,1].barbs(data['lons'][::nbarbs, ::nbarbs], data['lats'][::nbarbs, ::nbarbs],
-                        data['UGRD850 mb'][::nbarbs,::nbarbs], data['VGRD850 mb'][::nbarbs,::nbarbs], transform=data_proj)
+                        data['UGRD850 mb'][::nbarbs,::nbarbs]*1.94, data['VGRD850 mb'][::nbarbs,::nbarbs]*1.94, transform=data_proj)
 
         # Add decorations
         for ax in axes.flatten():
@@ -441,19 +650,19 @@ class model_plotter:
     ###      controls which variable is plotted where. Defaults to {"NE": "UGRD", "SE": "VGRD", "NW": "TMP", "SW": "DENS"}
     ###   forecast, optional, integer, the forecast hour to use (default=0)
     ###   latlon_extent, list of floats, domain over which to plot (west, east, south, north) in degrees
-    def text_plot(self, date, plevel, spath, corners={"NE": "UGRD", "SE": "VGRD", "NW": "TMP", "SW": "DENS"}, forecast=0, projection=ccrs.PlateCarree(), latlon_extent=[-135, -60, 20, 55]):
+    def text_plot(self, plevel, spath, corners={"NE": "UGRD", "SE": "VGRD", "NW": "TMP", "SW": "DENS"}, forecast=0, projection=ccrs.PlateCarree(), latlon_extent=[-135, -60, 20, 55]):
 
         # Preserve the current variable list
         old_vars = self.vars
 
         # Retrieve the desired variables (handle density if necessary)
         if ("DENS" in corners.values()):
-            values = list(corners.keys())+['TMP', 'SPFH']
+            values = list(corners.values())+['TMP', 'SPFH']
         else:
-            values = list(corners.keys())
-        new_vars = {f"{var}":f"{plevel:.0f} mb" for var in values}
+            values = list(corners.values())
+        new_vars = {f"{var}":[f"{plevel:.0f} mb"] for var in values}
         
-        self.set_vars({f"{var}":f"{plevel:.0f} mb" for var in corners.values()})
+        self.set_vars(new_vars)
 
         # Download the data
         data = self.download_vars()
@@ -468,24 +677,25 @@ class model_plotter:
         map_proj = projection
 
         # Make a plot with the gridded data displayed as text
-        fig, axes = pp.subplots(figsize=(18,12), subplot_kw={'projection': ccrs.PlateCarree()}, constrained_layout=True)
+        fig, ax = pp.subplots(figsize=(18,12), subplot_kw={'projection': map_proj}, constrained_layout=True)
         fig.suptitle(f'Valid Time: {(self.date+timedelta(hours=self.forecast)).strftime("%Y-%m-%d %H:%M UTC")}', fontsize=16, fontweight='bold')
 
         # Gridded data
-        info_string = f"{data[corners['NW']+f'{plevel} mb']}\t{data[corners['NE']+f'{plevel} mb']}\n{data[corners['SW']+f'{plevel} mb']}\t{data[corners['SE']+f'{plevel} mb']}"
-        for i, lon in enumerate(data['lons']):
-            for j, lat in enumerate(data['lats']):
-                info_string = f"{data[corners['NW']+f'{plevel} mb'][j,i]}\t{data[corners['NE']+f'{plevel} mb'][j,i]}\n{data[corners['SW']+f'{plevel} mb'][j,i]}\t{data[corners['SE']+f'{plevel} mb'][j,i]}"
-                ax.text(lon, lat, info_string, fontsize=12)
-                ax.scatter(lon, lat, c='black', s=4)        
+        npts = 50
+        stations = StationPlot(ax, data['lons'].flatten()[::npts], data['lats'].flatten()[::npts], clip_on=True, transform=data_proj, fontsize=10)
+        stations.plot_parameter('NW', data[corners['NW']+f"{plevel:.0f} mb"].flatten()[::npts], color='black')     
+        stations.plot_parameter('NE', data[corners['NE']+f"{plevel:.0f} mb"].flatten()[::npts], color='black')     
+        stations.plot_parameter('SW', data[corners['SW']+f"{plevel:.0f} mb"].flatten()[::npts], color='black')     
+        stations.plot_parameter('SE', data[corners['SE']+f"{plevel:.0f} mb"].flatten()[::npts], color='black')
+        stations.plot_symbol('C', np.ones(data['lons'][::npts].size, dtype=int)*8, sky_cover)
+
+        print(data['lons'].size)
 
         # Add decorations
-        for ax in axes.flatten():
-
-            ax.add_feature(cfeature.COASTLINE)
-            ax.add_feature(cfeature.BORDERS)
-            ax.add_feature(cfeature.STATES)
-            ax.set_extent(latlon_extent)
+        ax.add_feature(cfeature.COASTLINE)
+        ax.add_feature(cfeature.BORDERS)
+        ax.add_feature(cfeature.STATES)
+        ax.set_extent(latlon_extent)
 
         # Save the plot if desired
         if (type(spath) == str):
@@ -499,6 +709,17 @@ class model_plotter:
 
     ### Function to create default colormaps
     def create_colormaps(self):
+
+        # Surface colormaps
+        colors = {
+                    0.0: "#8B00FF",   # Violet (at -10)
+                    0.125: "#0000FF",  # Blue (at -5)
+                    0.25: "#008080",  # Teal (at 0)
+                    0.5: "#00FF00",  # Green (at 10)
+                    0.75: "#FFFF00",  # Yellow (at 20)
+                    1.0: "#FF0000"    # Red (at 30)
+                }
+        self.tempSFC = mcolor.LinearSegmentedColormap.from_list('tempSFC', list(colors.items()))
 
         # 850 colormaps
         colors = {
@@ -568,6 +789,11 @@ class model_plotter:
             self.url = f'{self.base_urls[self.source]}gfs.{self.date.strftime("%Y%m%d")}/{self.date.hour:02d}/'
             self.index_file = f'gfs.t{self.date.hour:02d}z.pgrb2.0p25.f{self.forecast:03d}.idx'
             self.file = f'gfs.t{self.date.hour:02d}z.pgrb2.0p25.f{self.forecast:03d}'
+
+        if (self.source == 'hrrr'):
+            self.url = f'{self.base_urls[self.source]}hrrr.{self.date.strftime("%Y%m%d")}/conus/'
+            self.index_file = f'hrrr.t{self.date.hour:02d}z.wrfprsf{self.forecast:02d}.grib2.idx'
+            self.file = f'hrrr.t{self.date.hour:02d}z.wrfprsf{self.forecast:02d}.grib2'
 
         # Read the model index file from the index url
         print(f'Downloading data from: {self.url+self.index_file}')
